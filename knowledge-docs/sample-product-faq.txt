@@ -1,0 +1,11 @@
+Product FAQ
+===========
+
+Q: What is the product activation process?
+A: Customers receive an activation email within 5 minutes of purchase. They should follow the verification link and create their account password. If the email is missing, advise them to check spam or request a resend through support.
+
+Q: How do I upgrade a customer's plan?
+A: Upgrades are performed in the billing console. Confirm the customer's account ID, select the new plan tier, and the change takes effect immediately. The first charge is prorated on the next invoice.
+
+Q: Where can I find the onboarding checklist?
+A: The onboarding checklist lives in Confluence under "Customer Success → Onboarding → Checklist". It covers the kickoff call template, data import steps, and training session agenda.

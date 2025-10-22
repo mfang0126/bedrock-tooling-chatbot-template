@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REGION=${REGION:-"ap-southeast-2"}
+FUNCTION_NAME=${FUNCTION_NAME:-"aws-chatbot-handler"}
+ROLE_NAME=${ROLE_NAME:-"aws-chatbot-lambda-role"}
+API_NAME=${API_NAME:-"aws-chatbot-http-api"}
+FRONTEND_BUCKET=${FRONTEND_BUCKET:-"aws-chatbot-frontend-$(date +%s)"}
+KB_BUCKET=${KB_BUCKET:-"aws-chatbot-knowledge-$(date +%s)"}
+API_BASE_URL=${API_BASE_URL:-"https://jsonplaceholder.typicode.com/"}
+API_TOKEN=${API_TOKEN:-""}
+
+echo "Deploying AWS Knowledge-Base Chatbot to ${REGION}..."
+
+echo "1. Preparing knowledge base bucket: ${KB_BUCKET}"
+aws s3 mb "s3://${KB_BUCKET}" --region "${REGION}"
+aws s3 sync knowledge-docs/ "s3://${KB_BUCKET}/"
+
+cat <<EOF
+
+⚠️  Manual step required:
+    1. Open the Amazon Bedrock console.
+    2. Create a Knowledge Base that points to s3://${KB_BUCKET}/.
+    3. Choose an embeddings model and finish the wizard.
+    4. Copy the Knowledge Base ID.
+
+EOF
+
+read -rp "Enter the Knowledge Base ID: " KB_ID
+if [[ -z "${KB_ID}" ]]; then
+  echo "Knowledge Base ID is required."
+  exit 1
+fi
+
+echo "2. Building backend Lambda bundle"
+pushd backend >/dev/null
+npm install
+npm run build
+zip -j ../function.zip dist/index.js >/dev/null
+popd >/dev/null
+
+echo "3. Ensuring IAM role ${ROLE_NAME}"
+aws iam create-role \
+  --role-name "${ROLE_NAME}" \
+  --assume-role-policy-document '{
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Principal": {"Service": "lambda.amazonaws.com"},
+      "Action": "sts:AssumeRole"
+    }]
+  }' >/dev/null 2>&1 || echo "IAM role already exists."
+
+aws iam attach-role-policy \
+  --role-name "${ROLE_NAME}" \
+  --policy-arn arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole >/dev/null 2>&1
+
+aws iam attach-role-policy \
+  --role-name "${ROLE_NAME}" \
+  --policy-arn arn:aws:iam::aws:policy/AmazonBedrockFullAccess >/dev/null 2>&1
+
+sleep 8
+ROLE_ARN=$(aws iam get-role --role-name "${ROLE_NAME}" --query "Role.Arn" --output text)
+
+LAM_ENV="Variables={KB_ID=${KB_ID},AWS_REGION=${REGION},API_BASE_URL=${API_BASE_URL}}"
+if [[ -n "${API_TOKEN}" ]]; then
+  LAM_ENV="Variables={KB_ID=${KB_ID},AWS_REGION=${REGION},API_BASE_URL=${API_BASE_URL},API_TOKEN=${API_TOKEN}}"
+fi
+
+echo "4. Creating or updating Lambda function ${FUNCTION_NAME}"
+aws lambda create-function \
+  --function-name "${FUNCTION_NAME}" \
+  --runtime nodejs20.x \
+  --handler dist/index.handler \
+  --zip-file fileb://function.zip \
+  --role "${ROLE_ARN}" \
+  --timeout 30 \
+  --memory-size 512 \
+  --environment "${LAM_ENV}" \
+  --region "${REGION}" >/dev/null 2>&1 || \
+aws lambda update-function-code \
+  --function-name "${FUNCTION_NAME}" \
+  --zip-file fileb://function.zip \
+  --region "${REGION}" >/dev/null
+
+aws lambda wait function-updated --function-name "${FUNCTION_NAME}" --region "${REGION}"
+
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+
+echo "5. Creating HTTP API ${API_NAME}"
+API_ID=$(aws apigatewayv2 create-api \
+  --name "${API_NAME}" \
+  --protocol-type HTTP \
+  --target "arn:aws:lambda:${REGION}:${ACCOUNT_ID}:function:${FUNCTION_NAME}" \
+  --region "${REGION}" \
+  --query "ApiId" \
+  --output text)
+
+aws lambda add-permission \
+  --function-name "${FUNCTION_NAME}" \
+  --statement-id "AllowInvokeFromApiGateway" \
+  --action "lambda:InvokeFunction" \
+  --principal apigateway.amazonaws.com \
+  --source-arn "arn:aws:execute-api:${REGION}:${ACCOUNT_ID}:${API_ID}/*" \
+  --region "${REGION}" >/dev/null 2>&1 || echo "Lambda invoke permission already exists."
+
+API_URL="https://${API_ID}.execute-api.${REGION}.amazonaws.com"
+echo "API endpoint: ${API_URL}"
+
+echo "6. Building frontend"
+pushd frontend >/dev/null
+npm install
+VITE_API_URL="${API_URL}" npm run build
+popd >/dev/null
+
+echo "7. Uploading frontend to S3 bucket ${FRONTEND_BUCKET}"
+aws s3 mb "s3://${FRONTEND_BUCKET}" --region "${REGION}"
+aws s3 sync frontend/dist/ "s3://${FRONTEND_BUCKET}/" --acl public-read
+aws s3 website "s3://${FRONTEND_BUCKET}" --index-document index.html --error-document index.html
+
+echo ""
+echo "✅ Deployment complete"
+echo "Frontend URL:  http://${FRONTEND_BUCKET}.s3-website-${REGION}.amazonaws.com"
+echo "API URL:       ${API_URL}"
+echo "KB Bucket:     s3://${KB_BUCKET}/"
